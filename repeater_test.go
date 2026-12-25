@@ -428,6 +428,18 @@ func TestBackoffReal(t *testing.T) {
 	}
 }
 
+func TestFixedDelayReal(t *testing.T) {
+	delay := 250 * time.Millisecond
+	r := NewFixed(2, delay)
+
+	err := r.Do(context.Background(), func() error { return errors.New("test error") })
+	require.Error(t, err)
+
+	// the wide gap between the limits lets a busy machine pass and still fails a doubled delay
+	assert.GreaterOrEqual(t, r.Stats().DelayDuration, delay)
+	assert.Less(t, r.Stats().DelayDuration, 2*delay)
+}
+
 func ExampleRepeater_Do() {
 	// create repeater with exponential backoff
 	r := NewBackoff(5, time.Second)
@@ -673,6 +685,7 @@ func TestStats(t *testing.T) {
 		assert.GreaterOrEqual(t, stats.WorkDuration, 15*time.Millisecond) // 3 attempts * 5ms each
 		// with exponential backoff: 10ms + 20ms = 30ms
 		assert.GreaterOrEqual(t, stats.DelayDuration, 30*time.Millisecond)
+		assert.LessOrEqual(t, stats.WorkDuration+stats.DelayDuration, stats.TotalDuration)
 	})
 }
 
