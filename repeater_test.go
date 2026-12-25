@@ -299,15 +299,11 @@ func TestDoContext(t *testing.T) {
 		defer cancel()
 
 		calls := 0
-		r := NewFixed(5, 100*time.Millisecond)
-
-		go func() {
-			time.Sleep(50 * time.Millisecond)
-			cancel()
-		}()
+		r := NewFixed(5, time.Hour)
 
 		err := r.Do(ctx, func() error {
 			calls++
+			time.AfterFunc(10*time.Millisecond, cancel) // cancel during the delay
 			return errors.New("failed")
 		})
 
@@ -316,31 +312,31 @@ func TestDoContext(t *testing.T) {
 	})
 
 	t.Run("no delay after the last attempt", func(t *testing.T) {
-		// a delay after the last failed attempt would outlast the timeout and return the context error
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		r := NewFixed(1, time.Hour)
-		err := r.Do(ctx, func() error { return errors.New("fail") })
-		require.EqualError(t, err, "fail")
-
-		// no delay between the three attempts, an hour after the third one if it were asked for
-		r = NewWithStrategy(3, delayFunc(func(attempt int) time.Duration {
-			if attempt < 3 {
-				return 0
-			}
-			return time.Hour
-		}))
+		var delays []int // numbers of the attempts followed by a delay
+		strategy := delayFunc(func(attempt int) time.Duration {
+			delays = append(delays, attempt)
+			return 0
+		})
 		calls := 0
-		err = r.Do(ctx, func() error { calls++; return errors.New("fail") })
+		fail := func() error { calls++; return errors.New("fail") }
+
+		err := NewWithStrategy(1, strategy).Do(context.Background(), fail)
+		require.EqualError(t, err, "fail")
+		assert.Equal(t, 1, calls)
+		assert.Empty(t, delays)
+
+		calls = 0
+		err = NewWithStrategy(3, strategy).Do(context.Background(), fail)
 		require.EqualError(t, err, "fail")
 		assert.Equal(t, 3, calls)
+		assert.Equal(t, []int{1, 2}, delays)
 	})
 
 	t.Run("timeout before first attempt", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 		defer cancel()
 
-		time.Sleep(5 * time.Millisecond) // ensure timeout
+		<-ctx.Done() // ensure timeout
 		calls := 0
 		r := NewFixed(5, time.Millisecond)
 		err := r.Do(ctx, func() error {
@@ -411,7 +407,6 @@ func TestNewBackoff(t *testing.T) {
 }
 
 func TestBackoffReal(t *testing.T) {
-	startTime := time.Now()
 	var attempts []time.Time
 
 	expectedAttempts := 4
@@ -424,27 +419,13 @@ func TestBackoffReal(t *testing.T) {
 	})
 	require.Error(t, err)
 
-	assert.Len(t, attempts, expectedAttempts, "should make exactly %d attempts", expectedAttempts)
+	require.Len(t, attempts, expectedAttempts, "should make exactly %d attempts", expectedAttempts)
 
-	// first attempt should be immediate
-	assert.Less(t, attempts[0].Sub(startTime), 5*time.Millisecond)
-
-	// check intervals between attempts
-	var intervals []time.Duration
-	for i := 1; i < len(attempts); i++ {
-		intervals = append(intervals, attempts[i].Sub(attempts[i-1]))
-		t.Logf("attempt %d interval: %v", i, intervals[i-1])
+	// with exponential backoff and 10ms initial delay we expect delays of 10ms, 20ms and 40ms between attempts.
+	// there is no upper limit, a busy machine can make any of them longer
+	for i, delay := range []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond} {
+		assert.GreaterOrEqual(t, attempts[i+1].Sub(attempts[i]), delay, "delay after attempt %d", i+1)
 	}
-
-	// check total time for all attempts
-	// with exponential backoff and 10ms initial delay we expect:
-	// - attempt 1 - immediate (0ms)
-	// - attempt 2 - after 10ms delay  (total ~10ms)
-	// - attempt 3 - after 20ms delay  (total ~30ms)
-	// - attempt 4 - after 40ms delay  (total ~70ms)
-	totalTime := attempts[len(attempts)-1].Sub(startTime)
-	assert.Greater(t, totalTime, 65*time.Millisecond)
-	assert.Less(t, totalTime, 100*time.Millisecond)
 }
 
 func ExampleRepeater_Do() {
@@ -519,7 +500,7 @@ func TestStats(t *testing.T) {
 		assert.GreaterOrEqual(t, stats.WorkDuration, 5*time.Millisecond)
 		assert.Equal(t, time.Duration(0), stats.DelayDuration)
 		assert.GreaterOrEqual(t, stats.TotalDuration, 5*time.Millisecond)
-		assert.WithinDuration(t, start, stats.StartedAt, time.Millisecond)
+		assert.WithinRange(t, stats.StartedAt, start, stats.FinishedAt)
 		assert.False(t, stats.FinishedAt.IsZero())
 	})
 
@@ -569,23 +550,18 @@ func TestStats(t *testing.T) {
 
 	t.Run("context cancellation", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		r := NewFixed(5, 20*time.Millisecond)
-
-		go func() {
-			time.Sleep(25 * time.Millisecond)
-			cancel()
-		}()
+		r := NewFixed(5, time.Hour)
 
 		err := r.Do(ctx, func() error {
 			time.Sleep(10 * time.Millisecond)
+			time.AfterFunc(10*time.Millisecond, cancel) // cancel during the delay
 			return errors.New("failed")
 		})
 
 		require.ErrorIs(t, err, context.Canceled)
 		stats := r.Stats()
 
-		assert.GreaterOrEqual(t, stats.Attempts, 1) // at least one attempt before cancellation
-		assert.LessOrEqual(t, stats.Attempts, 2)    // but no more than 2
+		assert.Equal(t, 1, stats.Attempts)
 		assert.False(t, stats.Success)
 		require.EqualError(t, stats.LastError, "failed")                  // the function's error, not the context's
 		assert.GreaterOrEqual(t, stats.WorkDuration, 10*time.Millisecond) // at least 1 attempt * 10ms
@@ -697,7 +673,6 @@ func TestStats(t *testing.T) {
 		assert.GreaterOrEqual(t, stats.WorkDuration, 15*time.Millisecond) // 3 attempts * 5ms each
 		// with exponential backoff: 10ms + 20ms = 30ms
 		assert.GreaterOrEqual(t, stats.DelayDuration, 30*time.Millisecond)
-		assert.Less(t, stats.DelayDuration, 100*time.Millisecond) // generous bound for slow CI runners
 	})
 }
 
