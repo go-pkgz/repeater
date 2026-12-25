@@ -11,7 +11,7 @@ import (
 )
 
 // ErrAny is a special sentinel error that, when passed as a critical error to Do,
-// makes it fail on any error from the function
+// makes it fail on any error from the function. It has no effect when an error classifier is set.
 var ErrAny = errors.New("any error")
 
 // ErrorClassifier determines if an error should be retried.
@@ -72,6 +72,7 @@ func NewFixed(attempts int, delay time.Duration) *Repeater {
 // Do repeats fun until it succeeds or max attempts reached
 // terminates immediately on context cancellation or if err matches any in termErrs.
 // if errs contains ErrAny, terminates on any error.
+// with an error classifier set, termErrs are ignored, ErrAny included.
 // The context is checked before each attempt and during the delay between attempts; when it ends there,
 // Do returns the context error while Stats().LastError keeps the last error returned by fun.
 // A running fun is not interrupted, so it has to watch ctx itself to stop early.
@@ -84,8 +85,9 @@ func (r *Repeater) Do(ctx context.Context, fun func() error, termErrs ...error) 
 	return err
 }
 
-// run makes the attempts. It returns how many it made, the last error of fun and the error for the caller, which is
-// the context error when ctx ended before an attempt.
+// run makes the attempts and returns their count, Stats.LastError and the error for the caller.
+// if ctx ends before the first attempt, both errors are the context error. between attempts, LastError keeps
+// the error from fun.
 func (r *Repeater) run(ctx context.Context, fun func() error, termErrs []error) (attempts int, lastErr, err error) {
 	for attempts < r.attempts {
 		if err = r.wait(ctx, attempts); err != nil {
