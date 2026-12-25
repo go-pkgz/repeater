@@ -693,3 +693,22 @@ func TestStats(t *testing.T) {
 type delayFunc func(attempt int) time.Duration
 
 func (f delayFunc) NextDelay(attempt int) time.Duration { return f(attempt) }
+
+func TestStats_PanicInFun(t *testing.T) {
+	r := NewFixed(3, 0)
+	calls := 0
+	require.Panics(t, func() {
+		_ = r.Do(context.Background(), func() error {
+			calls++
+			if calls == 2 {
+				panic("oops")
+			}
+			return errors.New("failed")
+		})
+	})
+	stats := r.Stats()
+	assert.False(t, stats.StartedAt.IsZero())
+	assert.Zero(t, stats.Attempts, "nothing is finalised by a run that did not return")
+	require.NoError(t, stats.LastError)
+	assert.True(t, stats.FinishedAt.IsZero())
+}

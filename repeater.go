@@ -76,88 +76,69 @@ func NewFixed(attempts int, delay time.Duration) *Repeater {
 // Do returns the context error while Stats().LastError keeps the last error returned by fun.
 // A running fun is not interrupted, so it has to watch ctx itself to stop early.
 func (r *Repeater) Do(ctx context.Context, fun func() error, termErrs ...error) error {
-	var lastErr error
+	r.stats = Stats{StartedAt: time.Now()}
+	attempts, lastErr, err := r.run(ctx, fun, termErrs)
+	r.stats.Attempts, r.stats.LastError = attempts, lastErr
+	r.stats.FinishedAt = time.Now()
+	r.stats.TotalDuration = r.stats.FinishedAt.Sub(r.stats.StartedAt)
+	return err
+}
 
-	// reset and initialize stats
-	r.stats = Stats{
-		StartedAt: time.Now(),
-	}
-
-	// finalizeStats updates the stats before returning
-	finalizeStats := func(attempts int, err error) {
-		r.stats.Attempts = attempts
-		r.stats.LastError = err
-		r.stats.FinishedAt = time.Now()
-		r.stats.TotalDuration = r.stats.FinishedAt.Sub(r.stats.StartedAt)
-	}
-
-	inErrors := func(err error) bool {
-		for _, e := range termErrs {
-			if errors.Is(e, ErrAny) {
-				return true
+// run makes the attempts. It returns how many it made, the last error of fun and the error for the caller, which is
+// the context error when ctx ended before an attempt.
+func (r *Repeater) run(ctx context.Context, fun func() error, termErrs []error) (attempts int, lastErr, err error) {
+	for attempts < r.attempts {
+		if err = r.wait(ctx, attempts); err != nil {
+			if attempts == 0 {
+				lastErr = err // fun never ran, the context error is the only one
 			}
-			if errors.Is(err, e) {
-				return true
-			}
-		}
-		return false
-	}
-
-	for attempt := 0; attempt < r.attempts; attempt++ {
-		// check context before each attempt
-		if err := ctx.Err(); err != nil {
-			if lastErr != nil {
-				finalizeStats(attempt, lastErr)
-			} else {
-				finalizeStats(attempt, err) // fun never ran, the context error is the only one
-			}
-			return err //nolint:wrapcheck // context errors are standard and don't need wrapping
+			return attempts, lastErr, err
 		}
 
 		workStart := time.Now()
-		var err error
-		if err = fun(); err == nil {
-			r.stats.WorkDuration += time.Since(workStart)
-			r.stats.Success = true
-			finalizeStats(attempt+1, nil)
-			return nil
-		}
-
+		lastErr = fun()
 		r.stats.WorkDuration += time.Since(workStart)
+		attempts++
 
-		lastErr = err
-
-		// if classifier is set, use it to determine if we should retry
-		if r.classifier != nil {
-			if !r.classifier(err) {
-				finalizeStats(attempt+1, err)
-				return err
-			}
-		} else if inErrors(err) {
-			// fall back to critical errors list if no classifier
-			finalizeStats(attempt+1, err)
-			return err
+		if lastErr == nil {
+			r.stats.Success = true
+			break
 		}
-
-		// don't sleep after the last attempt
-		if attempt < r.attempts-1 {
-			delay := r.strategy.NextDelay(attempt + 1)
-			if delay > 0 {
-				delayStart := time.Now()
-				select {
-				case <-ctx.Done():
-					r.stats.DelayDuration += time.Since(delayStart)
-					finalizeStats(attempt+1, lastErr)
-					return ctx.Err() //nolint:wrapcheck // context errors are standard and don't need wrapping
-				case <-time.After(delay):
-					r.stats.DelayDuration += time.Since(delayStart)
-				}
-			}
+		if !r.retryable(lastErr, termErrs) {
+			break
 		}
 	}
+	return attempts, lastErr, lastErr
+}
 
-	finalizeStats(r.attempts, lastErr)
-	return lastErr
+// wait holds the next attempt back for the delay the strategy gives after that many failed ones, the first one is
+// not delayed. It returns the context error when ctx is done before the attempt.
+func (r *Repeater) wait(ctx context.Context, failed int) error {
+	if failed > 0 {
+		if delay := r.strategy.NextDelay(failed); delay > 0 {
+			delayStart := time.Now()
+			select {
+			case <-ctx.Done():
+			case <-time.After(delay):
+			}
+			r.stats.DelayDuration += time.Since(delayStart)
+		}
+	}
+	return ctx.Err() //nolint:wrapcheck // context errors are standard and don't need wrapping
+}
+
+// retryable reports whether another attempt may follow err: the classifier decides if there is one, otherwise
+// any error is retried except those in termErrs, where ErrAny stands for all of them
+func (r *Repeater) retryable(err error, termErrs []error) bool {
+	if r.classifier != nil {
+		return r.classifier(err)
+	}
+	for _, e := range termErrs {
+		if errors.Is(e, ErrAny) || errors.Is(err, e) {
+			return false
+		}
+	}
+	return true
 }
 
 // SetErrorClassifier sets a function to determine if errors are retryable.
