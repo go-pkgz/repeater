@@ -71,7 +71,7 @@ func NewFixed(attempts int, delay time.Duration) *Repeater {
 
 // Do repeats fun until it succeeds or max attempts reached
 // terminates immediately on context cancellation or if err matches any in termErrs.
-// if errs contains ErrAny, terminates on any error.
+// if termErrs contains ErrAny, terminates on any error.
 // with an error classifier set, termErrs are ignored, ErrAny included.
 // The context is checked before each attempt and during the delay between attempts; when it ends there,
 // Do returns the context error while Stats().LastError keeps the last error returned by fun.
@@ -146,7 +146,7 @@ func (r *Repeater) retryable(err error, termErrs []error) bool {
 // SetErrorClassifier sets a function to determine if errors are retryable.
 // This can be used with any repeater strategy (NewFixed, NewBackoff, NewWithStrategy).
 // When a classifier is set, the errors passed to Do, ErrAny included, are ignored.
-// Returns true to retry, false to stop immediately.
+// The classifier returns true to retry, false to stop immediately.
 func (r *Repeater) SetErrorClassifier(classifier ErrorClassifier) {
 	r.classifier = classifier
 }
